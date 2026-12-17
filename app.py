@@ -4,7 +4,8 @@ import requests
 st.set_page_config(page_title="Koşu Analiz", layout="wide")
 st.title("TJK Koşu Analiz Paneli")
 
-BASE_URL = "https://workers.dev"
+# Kendi tam Worker adresiniz:
+BASE_URL = "https://fragrant-hat-ae48.raceanaliz.workers.dev"
 
 # Worker'ınızdaki mevcut uç noktalar (endpoints)
 endpoint = st.selectbox(
@@ -40,4 +41,3 @@ if st.button("Veriyi Getir"):
             
     except Exception as e:
         st.error(f"Bağlantı hatası: {e}")
-
