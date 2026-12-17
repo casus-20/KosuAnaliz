@@ -918,20 +918,33 @@ async function discoverCitiesForDate(date){
   const entries=Object.entries(CITY_IDS).map(([name,id])=>({name,id}));
   const results=[];
 
+  // Her hipodrom yalnızca bir kez sorgulanır. Sonuçlar /api/tjk/cities
+  // yanıtında doğrudan kullanılır; ikinci bir fetchDaily turu yapılmaz.
   for(const {name,id} of entries){
     try{
       const d=await fetchDaily(date,name);
-      if(d.races.length)
-        results.push({
-          name,id,
-          raceCount:d.races.length,
-          status:d.status,
-          sourceUrl:d.url
-        });
-    }catch(e){}
-  }
+      results.push({
+        name,id,
+        raceCount:d.races.length,
+        horseCount:d.races.reduce((a,r)=>a+r.horses.length,0),
+        status:d.status,
+        sourceUrl:d.url
+      });
 
-  return results.length?results:entries;
+      // TJK kota sınırına ulaşıldıysa diğer şehirlere yüklenme.
+      if(d.status===429) break;
+    }catch(e){
+      results.push({
+        name,id,raceCount:0,horseCount:0,status:0,
+        error:String(e?.message||e)
+      });
+    }
+  }
+  return results;
+}
+
+async function tjkPause(ms=900){
+  return new Promise(resolve=>setTimeout(resolve,ms));
 }
 
 async function fetchDaily(date,city){
@@ -950,9 +963,13 @@ async function fetchDaily(date,city){
 
   for(const url of urls){
     try{
+      await tjkPause();
       const r=await fetchT(url);
       last={status:r.status,url};
 
+      // 429: TJK açıkça hız sınırı uyguluyor; alternatif URL'lerle
+      // aynı isteği tekrarlayıp engeli ağırlaştırma.
+      if(r.status===429) return {races:[],status:r.status,url};
       if(r.status>=400) continue;
 
       const races=parseDaily(r.text);
@@ -977,9 +994,13 @@ async function fetchDaily(date,city){
 
   for(const url of kayitUrls){
     try{
+      await tjkPause();
       const r=await fetchT(url);
       last={status:r.status,url};
 
+      // 429: TJK açıkça hız sınırı uyguluyor; alternatif URL'lerle
+      // aynı isteği tekrarlayıp engeli ağırlaştırma.
+      if(r.status===429) return {races:[],status:r.status,url};
       if(r.status>=400) continue;
 
       const races=parseKayitlar(r.text);
@@ -1021,36 +1042,14 @@ export default {
 
       if(p==="/api/tjk/cities"){
         const date=q.get("date")||new Date().toISOString().slice(0,10);
-        const entries=await discoverCitiesForDate(date);
-
-        const results=await Promise.all(entries.map(async ({name,id})=>{
-          try{
-            const d=await fetchDaily(date,name);
-
-            return {
-              name,
-              id,
-              raceCount:d.races.length,
-              horseCount:d.races.reduce((a,r)=>a+r.horses.length,0),
-              status:d.status,
-              sourceUrl:d.url
-            };
-          }catch(e){
-            return {
-              name,id,
-              raceCount:0,
-              horseCount:0,
-              status:0,
-              error:String(e.message||e)
-            };
-          }
-        }));
+        const results=await discoverCitiesForDate(date);
 
         return out({
           ok:true,
           date,
           cities:results.filter(x=>x.raceCount>0),
-          checked:results
+          checked:results,
+          stoppedByRateLimit:results.some(x=>x.status===429)
         });
       }
 
