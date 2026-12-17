@@ -914,110 +914,83 @@ async function fetchT(url){
   }
 }
 
+const TJK_JSON="https://ebayi.tjk.org/s/d/";
+
+function ymd(date){return String(date||"").replace(/-/g,"").replace(/[^0-9]/g,"").slice(0,8)}
+function jsonRaceSurface(v){
+  const s=String(v||"").trim();
+  if(/^kum$/i.test(s)||/sand/i.test(s))return "Kum";
+  if(/^çim$/i.test(s)||/^cim$/i.test(s)||/turf/i.test(s))return "Çim";
+  if(/sentetik|polytrack/i.test(s))return "Sentetik";
+  return s;
+}
+function jsonHorse(h){
+  const agf=h.AGF1??h.AGF??h.AGFORANI??"";
+  return {
+    no:String(h.NO??h.SIRA??""),name:String(h.AD??h.ATADI??h.AT??"").trim(),
+    age:String(h.YAS??""),origin:[h.BABA,h.ANNE,h.ANNEBABA].filter(Boolean).join(" - "),
+    weight:String(h.KILO??h.SIKLET??""),jockey:String(h.JOKEYADI??h.JOKEY??""),
+    owner:String(h.SAHIPADI??h.SAHIP??""),trainer:String(h.ANTRENORADI??h.ANTRENOR??""),
+    st:String(h.START??h.ST??""),hp:String(h.HANDIKAP??h.HP??""),
+    last6:String(h.SON6??(Array.isArray(h.SON6_ARR)?h.SON6_ARR.join(""):"")),
+    lastDate:String(h.SONKOSUTARIHI??h.SON_KOSU_TARIHI??""),kgs:String(h.KGS??""),s20:String(h.S20??""),
+    bestTime:String(h.ENIYIDERECE??""),bestInfo:"",bestCity:"",bestDate:"",bestDistance:"",
+    odds:String(h.GANYAN??h.GNY??""),agf:String(agf),workout:String(h.IDMAN??""),
+    atId:String(h.KOD??h.ATKODU??h.AT_ID??"")
+  };
+}
+function jsonRace(r,i){
+  const horses=(Array.isArray(r.atlar)?r.atlar:Array.isArray(r.ATLAR)?r.ATLAR:[]).map(jsonHorse).filter(h=>h.name);
+  const distance=Number(String(r.MESAFE??r.MESAFE_METRE??"").replace(/[^0-9]/g,""))||null;
+  const surface=jsonRaceSurface(r.PISTADI_TR??r.PIST??r.PISTADI??"");
+  const detail=String(r.BILGI_TR??r.CINSDETAY_TR??r.GRUP_TR??"");
+  return {no:Number(r.NO??r.RACENO??i+1)||i+1,time:normTime(r.SAAT??""),name:detail||`Koşu ${i+1}`,
+    meta:{distance,surface,raceName:detail,detail,eid:String(r.ENIYIDERECE??""),raw:detail,pist:String(r.PIST??"")},horses};
+}
+async function fetchTjkJson(url){
+  const ctrl=new AbortController();const timer=setTimeout(()=>ctrl.abort(),25000);
+  try{
+    const r=await fetch(url,{headers:{"User-Agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/128 Safari/537.36","Accept":"application/json,text/plain,*/*","Accept-Language":"tr-TR,tr;q=0.9,en;q=0.8","Referer":"https://www.tjk.org/"},signal:ctrl.signal});
+    const text=await r.text();let data=null;try{data=JSON.parse(text)}catch{}
+    return {status:r.status,text,data};
+  }finally{clearTimeout(timer)}
+}
+async function getJsonCities(date){
+  const stamp=ymd(date);const url=`${TJK_JSON}program/${stamp}/yarislar.json`;
+  const res=await fetchTjkJson(url);
+  if(res.status>=400||!res.data) return {entries:[],status:res.status,url,error:!res.data?"TJK JSON yanıtı çözümlenemedi":""};
+  const data=Array.isArray(res.data)?res.data:(Array.isArray(res.data.data)?res.data.data:[]);
+  const entries=data.map(x=>({key:String(x.KEY??""),name:String(x.YER??x.AD??x.KEY??""),displayName:String(x.AD??x.YER??x.KEY??""),id:null,raceCount:0,horseCount:0})).filter(x=>x.key&&x.name);
+  return {entries,status:res.status,url};
+}
+async function tjkPause(ms=150){return new Promise(resolve=>setTimeout(resolve,ms))}
+async function fetchDailyForEntry(date,entry){
+  await tjkPause();
+  const url=`${TJK_JSON}program/${ymd(date)}/full/${encodeURIComponent(entry.key)}.json`;
+  const res=await fetchTjkJson(url);
+  if(res.status>=400||!res.data)return {races:[],status:res.status,url,error:!res.data?"TJK yarış JSON verisi çözümlenemedi":""};
+  const raw=res.data;
+  const raceRows=Array.isArray(raw.kosular)?raw.kosular:(Array.isArray(raw.KOSULAR)?raw.KOSULAR:[]);
+  const races=raceRows.map(jsonRace).filter(r=>r.horses.length);
+  return {races,status:res.status,url,source:"TJK JSON",cityKey:entry.key,cityName:entry.displayName,weather:raw.hava??null};
+}
 async function discoverCitiesForDate(date){
-  const entries=Object.entries(CITY_IDS).map(([name,id])=>({name,id}));
+  const index=await getJsonCities(date);
+  if(!index.entries.length)return [];
   const results=[];
-
-  // Her hipodrom yalnızca bir kez sorgulanır. Sonuçlar /api/tjk/cities
-  // yanıtında doğrudan kullanılır; ikinci bir fetchDaily turu yapılmaz.
-  for(const {name,id} of entries){
-    try{
-      const d=await fetchDaily(date,name);
-      results.push({
-        name,id,
-        raceCount:d.races.length,
-        horseCount:d.races.reduce((a,r)=>a+r.horses.length,0),
-        status:d.status,
-        sourceUrl:d.url
-      });
-
-      // TJK kota sınırına ulaşıldıysa diğer şehirlere yüklenme.
-      if(d.status===429) break;
-    }catch(e){
-      results.push({
-        name,id,raceCount:0,horseCount:0,status:0,
-        error:String(e?.message||e)
-      });
-    }
+  for(const entry of index.entries){
+    const d=await fetchDailyForEntry(date,entry);
+    results.push({name:entry.name,displayName:entry.displayName,key:entry.key,id:null,raceCount:d.races.length,horseCount:d.races.reduce((a,r)=>a+r.horses.length,0),status:d.status,sourceUrl:d.url});
   }
   return results;
 }
-
-async function tjkPause(ms=900){
-  return new Promise(resolve=>setTimeout(resolve,ms));
-}
-
 async function fetchDaily(date,city){
-  const d=encodeURIComponent(dateTR(date));
-  const c=encodeURIComponent(city);
-  const id=CITY_IDS[city]||9;
-
-  const urls=[
-    `${TJK}/TR/YarisSever/Info/Page/GunlukYarisProgrami?QueryParameter_Tarih=${d}&SehirAdi=${c}&SehirId=${id}`,
-    `${TJK}/TR/YarisSever/Info/Sehir/GunlukYarisProgrami?QueryParameter_Tarih=${d}&SehirAdi=${c}&SehirId=${id}`,
-    `${TJK}/TR/YarisSever/Info/Page/GunlukYarisProgrami?1=1&Era=today&QueryParameter_Tarih=${d}&SehirAdi=${c}`,
-    `${TJK}/TR/YarisSever/Info/Sehir/GunlukYarisProgrami?Era=today&QueryParameter_Tarih=${d}&SehirAdi=${c}&SehirId=${id}`
-  ];
-
-  let last={status:0,url:urls[0]};
-
-  for(const url of urls){
-    try{
-      await tjkPause();
-      const r=await fetchT(url);
-      last={status:r.status,url};
-
-      // 429: TJK açıkça hız sınırı uyguluyor; alternatif URL'lerle
-      // aynı isteği tekrarlayıp engeli ağırlaştırma.
-      if(r.status===429) return {races:[],status:r.status,url};
-      if(r.status>=400) continue;
-
-      const races=parseDaily(r.text);
-
-      if(races.length){
-        return {
-          races,
-          status:r.status,
-          url,
-          source:"GunlukYarisProgrami"
-        };
-      }
-    }catch(e){
-      last={status:0,url,error:String(e.message||e)};
-    }
-  }
-
-  const kayitUrls=[
-    `${TJK}/TR/YarisSever/Info/Sehir/Kayitlar?Era=today&QueryParameter_Tarih=${d}&SehirAdi=${c}&SehirId=${id}`,
-    `${TJK}/TR/Yarissever/Info/Sehir/Kayitlar?Era=today&QueryParameter_Tarih=${d}&SehirAdi=${c}&SehirId=${id}`
-  ];
-
-  for(const url of kayitUrls){
-    try{
-      await tjkPause();
-      const r=await fetchT(url);
-      last={status:r.status,url};
-
-      // 429: TJK açıkça hız sınırı uyguluyor; alternatif URL'lerle
-      // aynı isteği tekrarlayıp engeli ağırlaştırma.
-      if(r.status===429) return {races:[],status:r.status,url};
-      if(r.status>=400) continue;
-
-      const races=parseKayitlar(r.text);
-
-      if(races.length)
-        return {
-          races,
-          status:r.status,
-          url,
-          source:"Kayitlar"
-        };
-    }catch(e){
-      last={status:0,url,error:String(e.message||e)};
-    }
-  }
-
-  return {races:[],status:last.status,url:last.url};
+  const index=await getJsonCities(date);
+  if(!index.entries.length)return {races:[],status:index.status,url:index.url,error:index.error||"Bu tarihte TJK hipodrom listesi bulunamadı"};
+  const wanted=String(city||"").trim().toLocaleLowerCase("tr-TR");
+  const entry=index.entries.find(x=>x.key.toLocaleLowerCase("tr-TR")===wanted||x.name.toLocaleLowerCase("tr-TR")===wanted||x.displayName.toLocaleLowerCase("tr-TR")===wanted);
+  if(!entry)return {races:[],status:404,url:index.url,error:`Hipodrom bulunamadı: ${city}`};
+  return await fetchDailyForEntry(date,entry);
 }
 
 export default {
@@ -1043,14 +1016,7 @@ export default {
       if(p==="/api/tjk/cities"){
         const date=q.get("date")||new Date().toISOString().slice(0,10);
         const results=await discoverCitiesForDate(date);
-
-        return out({
-          ok:true,
-          date,
-          cities:results.filter(x=>x.raceCount>0),
-          checked:results,
-          stoppedByRateLimit:results.some(x=>x.status===429)
-        });
+        return out({ok:true,date,cities:results,checked:results,stoppedByRateLimit:false,source:"TJK JSON"});
       }
 
       if(p==="/api/tjk/data"){
@@ -1061,9 +1027,10 @@ export default {
 
         return out({
           ok:true,
-          source:"TJK Günlük Yarış Programı",
+          source:"TJK JSON",
           date,
           city,
+          cityKey:daily.cityKey||null,
           status:daily.status,
           sourceUrl:daily.url,
           raceCount:races.length,
